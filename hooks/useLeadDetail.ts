@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
+import { contactPolicy } from '@/lib/leads/contactPolicy';
 import { useSubmitGuard } from '@/hooks/useSubmitGuard';
 import {
     addLeadActivity,
     addLeadNote,
     fetchLead,
+    verifyMktrContact,
     fetchLeadActivities,
     fetchTeamAgents,
     reassignLead,
@@ -129,6 +132,7 @@ function useLeadReassign({ lead, userId, userRole, fullName, setActivities }: Us
     const [isReassigning, setIsReassigning] = useState(false);
 
     const handleOpenReassign = useCallback(async () => {
+        if (!lead || lead.source_name === 'mktr') return;
         if (userId && lead) {
             const { data } = await fetchTeamAgents(userId, userRole);
             setAllAgents(data);
@@ -139,7 +143,7 @@ function useLeadReassign({ lead, userId, userRole, fullName, setActivities }: Us
 
     const handleReassign = useCallback(
         async (toAgent: { id: string; full_name: string }) => {
-            if (!lead || !userId) return;
+            if (!lead || !userId || lead.source_name === 'mktr') return;
             const fromId = lead.assigned_to;
             const fromAgent = allAgents.find((a) => a.id === fromId);
             const fromName = fromAgent?.full_name || null;
@@ -196,38 +200,103 @@ function useLeadReassign({ lead, userId, userRole, fullName, setActivities }: Us
 // ---------------------------------------------------------------------------
 
 export function useLeadDetail({ leadId, userId, userRole, fullName }: UseLeadDetailParams) {
-    const [lead, setLead] = useState<Lead | null>(null);
+    const [loaded, setLoaded] = useState<{ row: Lead; account: string } | null>(null);
+    const account = JSON.stringify([leadId, userId, userRole]);
+    const lead = loaded?.account === account ? loaded.row : null;
+    const generation = useRef(0);
+    const pendingTimeout = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    const active = useRef(AppState.currentState == null || AppState.currentState === 'active');
     const [activities, setActivities] = useState<LeadActivity[]>([]);
     const [currentStatus, setCurrentStatus] = useState<LeadStatus>('new');
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
 
+    const forget = useCallback(() => {
+        generation.current++;
+        clearTimeout(pendingTimeout.current);
+        setLoaded(null);
+        setActivities([]);
+        setCurrentStatus('new');
+    }, []);
+
     const loadData = useCallback(async () => {
-        if (!leadId) return;
-
-        try {
-            setError(null);
-            const [leadResult, activitiesResult] = await Promise.all([fetchLead(leadId), fetchLeadActivities(leadId)]);
-
-            if (leadResult.data) {
-                setLead(leadResult.data);
-                setCurrentStatus(leadResult.data.status);
-            }
-            if (leadResult.error) {
-                setError('Failed to load lead details');
-            }
-            if (activitiesResult.data) {
-                setActivities(activitiesResult.data);
-            }
-        } catch {
+        if (!leadId || !active.current) return;
+        const request = ++generation.current;
+        const fail = () => {
+            if (request !== generation.current) return;
+            forget();
             setError('Failed to load lead details');
+            setIsLoading(false);
+        };
+        if (!userId) return fail();
+        clearTimeout(pendingTimeout.current);
+        const timeout = setTimeout(fail, 8000);
+        pendingTimeout.current = timeout;
+        try {
+            const [result, history] = await Promise.all([fetchLead(leadId), fetchLeadActivities(leadId)]);
+            if (request !== generation.current) return;
+            if (result.error || !result.data || result.data.id !== leadId) return fail();
+            setError(null);
+            setLoaded({ row: result.data, account });
+            setCurrentStatus(result.data.status);
+            setActivities(history.error ? [] : history.data || []);
+            setIsLoading(false);
+        } catch {
+            fail();
+        } finally {
+            clearTimeout(timeout);
         }
-        setIsLoading(false);
-    }, [leadId]);
+    }, [leadId, userId, account, forget]);
 
     useEffect(() => {
-        loadData();
-    }, [loadData]);
+        forget();
+        setIsLoading(true);
+        void loadData();
+        const subscription = AppState.addEventListener('change', (state) => {
+            active.current = state === 'active';
+            forget();
+            setIsLoading(true);
+            if (active.current) void loadData();
+        });
+        return () => {
+            generation.current++;
+            clearTimeout(pendingTimeout.current);
+            subscription.remove();
+        };
+    }, [loadData, forget]);
+
+    useEffect(() => {
+        if (lead?.source_name !== 'mktr') return;
+        const timer = setInterval(() => { void loadData(); }, 10000);
+        return () => clearInterval(timer);
+    }, [lead?.source_name, loadData]);
+
+    // A rendered button is not authority to launch the dialer. Re-read on
+    // every MKTR contact and invalidate a response that crossed an app switch.
+    const authorizeContact = useCallback(async (channel: 'call' | 'whatsapp') => {
+        if (!lead || !active.current || !contactPolicy(lead)[channel]) return null;
+        if (lead.source_name !== 'mktr') return lead.phone;
+        const request = generation.current;
+        const fresh = await fetchLead(lead.id).catch(() => null);
+        if (request !== generation.current || !active.current) return null;
+        const row = fresh?.data;
+        if (!row || fresh?.error || row.source_name !== 'mktr' || row.id !== lead.id ||
+            row.assigned_to !== lead.assigned_to || row.phone !== lead.phone) {
+            forget();
+            setError('Lead access changed. Refresh before contacting.');
+            return null;
+        }
+        setLoaded({ row, account });
+        if (!contactPolicy(row)[channel]) return null;
+        const allowed = await verifyMktrContact(row, channel).catch(() => false);
+        if (request !== generation.current || !active.current) return null;
+        if (!allowed || !contactPolicy(row)[channel]) {
+            forget();
+            setError('MKTR could not confirm contact permission. Refresh before contacting.');
+            return null;
+        }
+        return row.phone;
+    }, [lead, account, forget]);
 
     const logActivity = useCallback(
         async (type: 'call' | 'whatsapp', description: string, metadata: Record<string, any>) => {
@@ -261,7 +330,8 @@ export function useLeadDetail({ leadId, userId, userRole, fullName }: UseLeadDet
 
     return {
         lead,
-        activities,
+        activities: lead ? activities : [],
+        authorizeContact,
         currentStatus,
         isLoading,
         error,

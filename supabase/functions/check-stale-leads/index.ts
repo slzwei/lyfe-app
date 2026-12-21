@@ -5,6 +5,7 @@
  * Deduplicates by checking if a stale notification was already sent for the
  * same lead in the last 7 days.
  */
+import { reminderBody } from './reminder.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const STALE_DAYS = 14;
@@ -59,28 +60,30 @@ Deno.serve(async (req) => {
         const dedupSince = new Date(Date.now() - DEDUP_DAYS * 24 * 60 * 60 * 1000).toISOString();
 
         // Find leads with no update in STALE_DAYS and not already won/lost
-        const { data: staleLeads } = await supabase
+        const { data: staleLeads, error: staleError } = await supabase
             .from('leads')
-            .select('id, full_name, assigned_to, updated_at')
+            .select('id, full_name, assigned_to, updated_at, source_name')
+            .not('assigned_to', 'is', null)
             .lt('updated_at', staleDate)
             .not('status', 'in', '("won","lost")');
 
-        if (!staleLeads || staleLeads.length === 0) {
+        if (staleError || !staleLeads) throw new Error('Stale lead lookup failed');
+        if (staleLeads.length === 0) {
             return new Response(JSON.stringify({ sent: 0 }), {
                 headers: { 'Content-Type': 'application/json' },
             });
         }
 
         // Get recently sent stale notifications to dedup
-        const leadIds = staleLeads.map((l: { id: string }) => l.id);
-        const { data: recentNotifs } = await supabase
+        const { data: recentNotifs, error: recentError } = await supabase
             .from('notifications')
             .select('data')
             .eq('type', 'lead_stale')
             .gte('created_at', dedupSince);
 
+        if (recentError || !recentNotifs) throw new Error('Reminder deduplication failed');
         const recentlyNotified = new Set(
-            (recentNotifs || [])
+            recentNotifs
                 .map((n: { data: Record<string, unknown> }) => (n.data as Record<string, string>)?.leadId)
                 .filter(Boolean),
         );
@@ -95,10 +98,12 @@ Deno.serve(async (req) => {
 
         // Look up managers for each agent
         const agentIds = [...new Set(newStaleLeads.map((l: { assigned_to: string }) => l.assigned_to))];
-        const { data: agents } = await supabase.from('users').select('id, reports_to').in('id', agentIds);
+        const { data: agents, error: agentError } = await supabase.from('users')
+            .select('id, reports_to').in('id', agentIds);
+        if (agentError || !agents) throw new Error('Manager lookup failed');
 
         const agentManagerMap = new Map<string, string>();
-        for (const agent of agents || []) {
+        for (const agent of agents) {
             if (agent.reports_to) agentManagerMap.set(agent.id, agent.reports_to);
         }
 
@@ -117,11 +122,13 @@ Deno.serve(async (req) => {
 
             const daysSince = Math.floor((Date.now() - new Date(lead.updated_at).getTime()) / (1000 * 60 * 60 * 24));
 
+            const body = reminderBody(lead, daysSince);
+            if (!body) continue;
             rows.push({
                 user_id: managerId,
                 type: 'lead_stale',
                 title: 'Stale Lead',
-                body: `${lead.full_name} has had no activity for ${daysSince} days`,
+                body,
                 data: {
                     route: `/(tabs)/leads/${lead.id}`,
                     leadId: lead.id,
@@ -130,8 +137,10 @@ Deno.serve(async (req) => {
         }
 
         if (rows.length > 0) {
-            await supabase.from('notifications').insert(rows);
-            totalSent = rows.length;
+            // A database guard can suppress an insert. Count only recorded reminders.
+            const { data: inserted, error } = await supabase.from('notifications').insert(rows).select('id');
+            if (error || !inserted) throw new Error('Reminder insert failed');
+            totalSent = inserted.length;
         }
 
         return new Response(JSON.stringify({ sent: totalSent }), {

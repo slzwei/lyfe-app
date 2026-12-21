@@ -15,7 +15,7 @@
  *   - users (own row)
  *   - candidates (where created_by_id = caller OR assigned_manager_id = caller)
  *   - candidate_profiles (where user_id = caller)
- *   - leads (assigned_to or created_by = caller)
+ *   - visible leads (MKTR imports require current assignment to the caller)
  *   - lead_activities (user_id = caller)
  *   - candidate_activities (user_id = caller)
  *   - exam_attempts (user_id = caller)
@@ -29,6 +29,7 @@
  *
  * Output: { url: string, expires_at: ISO timestamp, size_bytes: number }
  */
+import { readLeadExport } from './lead-data.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const ALLOWED_ORIGINS = (Deno.env.get('ALLOWED_ORIGINS') || '')
@@ -111,7 +112,7 @@ Deno.serve(async (req) => {
         const userId = caller.id;
 
         // Helper that swallows "no rows" / RLS-empty results to a [] / null.
-        const safe = async <T>(p: Promise<{ data: T | null; error: unknown }>): Promise<T | null> => {
+        const safe = async <T>(p: PromiseLike<{ data: T | null; error: unknown }>): Promise<T | null> => {
             try {
                 const r = await p;
                 return r.data ?? null;
@@ -124,13 +125,9 @@ Deno.serve(async (req) => {
             userRow,
             candidateProfile,
             candidatesIOwn,
-            leadsAssigned,
-            leadsCreated,
-            leadActivities,
             candidateActivities,
             examAttempts,
             discResults,
-            notifications,
             eventAttendees,
             roadshowAttendance,
         ] = await Promise.all([
@@ -139,23 +136,18 @@ Deno.serve(async (req) => {
             safe(
                 admin.from('candidates').select('*').or(`created_by_id.eq.${userId},assigned_manager_id.eq.${userId}`),
             ),
-            safe(admin.from('leads').select('*').eq('assigned_to', userId)),
-            safe(admin.from('leads').select('*').eq('created_by', userId)),
-            safe(admin.from('lead_activities').select('*').eq('user_id', userId)),
             safe(admin.from('candidate_activities').select('*').eq('user_id', userId)),
             safe(admin.from('exam_attempts').select('*').eq('user_id', userId)),
             safe(admin.from('disc_results').select('*').eq('user_id', userId)),
-            safe(
-                admin
-                    .from('notifications')
-                    .select('*')
-                    .eq('user_id', userId)
-                    .gte('created_at', new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString()),
-            ),
             safe(admin.from('event_attendees').select('*').eq('user_id', userId)),
             safe(admin.from('roadshow_attendance').select('*').eq('user_id', userId)),
         ]);
 
+        const leadData = await readLeadExport(
+            userClient,
+            userId,
+            new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString(),
+        );
         const bundle = {
             export_format_version: 1,
             exported_at: new Date().toISOString(),
@@ -164,13 +156,10 @@ Deno.serve(async (req) => {
                 user: userRow,
                 candidate_profile: candidateProfile,
                 candidates_managed_or_created: candidatesIOwn,
-                leads_assigned: leadsAssigned,
-                leads_created: leadsCreated,
-                lead_activities: leadActivities,
+                ...leadData,
                 candidate_activities: candidateActivities,
                 exam_attempts: examAttempts,
                 disc_results: discResults,
-                notifications_last_90_days: notifications,
                 event_attendees: eventAttendees,
                 roadshow_attendance: roadshowAttendance,
             },

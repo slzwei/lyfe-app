@@ -16,6 +16,7 @@ export {
     assignLead,
     setLeadArchived,
 } from './crud';
+export { verifyMktrContact } from './verifyMktrContact';
 export { fetchLeadActivities, addLeadNote, addLeadActivity, reassignLead } from './activities';
 export {
     LeadPipelineStats,

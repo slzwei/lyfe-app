@@ -69,7 +69,7 @@ function LeadCard({ lead, onPress, lastActivity, agentName }: LeadCardProps) {
                         <Text style={[styles.name, { color: colors.textPrimary }]} numberOfLines={1}>
                             {lead.full_name}
                         </Text>
-                        {lead.phone && (
+                        {lead.phone && lead.source_name !== 'mktr' && (
                             <Text style={[styles.phone, { color: colors.textTertiary }]}>
                                 {formatSgPhone(lead.phone)}
                             </Text>
