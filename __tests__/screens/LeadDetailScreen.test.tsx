@@ -8,6 +8,7 @@
  * manager gating + banner, recording/transcript.
  */
 import React from 'react';
+import { AppState } from 'react-native';
 import { render, waitFor } from '@testing-library/react-native';
 import { useLocalSearchParams, useRouter, useSegments } from 'expo-router';
 import { useAuth } from '@/contexts/AuthContext';
@@ -101,6 +102,8 @@ const MOCK_ACTIVITIES = [
 
 beforeEach(() => {
     jest.clearAllMocks();
+    // The RN preset uses a mock function in place of the foreground state.
+    AppState.currentState = 'active';
 
     (useTheme as jest.Mock).mockReturnValue({
         colors: Colors.light,
@@ -275,9 +278,21 @@ describe('LeadDetailScreen', () => {
 
 it('shows per-channel limits and removes independent reassignment for an imported lead', async () => {
     (useViewMode as jest.Mock).mockReturnValue({ viewMode: 'manager', canToggle: true, isReady: true });
-    (fetchLead as jest.Mock).mockResolvedValue({ data: { ...MOCK_LEAD, source_name: 'mktr',
-        mktr_dnc: { revision: '4', status: 'registered', noVoiceCall: true, noTextMessage: false, noFax: false, validUntil: null },
-    }, error: null });
+    (fetchLead as jest.Mock).mockResolvedValue({
+        data: {
+            ...MOCK_LEAD,
+            source_name: 'mktr',
+            mktr_dnc: {
+                revision: '4',
+                status: 'registered',
+                noVoiceCall: true,
+                noTextMessage: false,
+                noFax: false,
+                validUntil: null,
+            },
+        },
+        error: null,
+    });
     const { getByTestId, getByText, queryByTestId } = render(<LeadDetailScreen />);
     await waitFor(() => expect(getByText('No calls')).toBeTruthy());
     expect(getByTestId('lead-call-action')).toBeDisabled();
