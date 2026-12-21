@@ -5,6 +5,7 @@
  * Deduplicates by checking if a stale notification was already sent for the
  * same lead in the last 7 days.
  */
+import { reminderBody } from './reminder.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const STALE_DAYS = 14;
@@ -61,7 +62,8 @@ Deno.serve(async (req) => {
         // Find leads with no update in STALE_DAYS and not already won/lost
         const { data: staleLeads } = await supabase
             .from('leads')
-            .select('id, full_name, assigned_to, updated_at')
+            .select('id, full_name, assigned_to, updated_at, source_name')
+            .not('assigned_to', 'is', null)
             .lt('updated_at', staleDate)
             .not('status', 'in', '("won","lost")');
 
@@ -117,11 +119,13 @@ Deno.serve(async (req) => {
 
             const daysSince = Math.floor((Date.now() - new Date(lead.updated_at).getTime()) / (1000 * 60 * 60 * 24));
 
+            const body = reminderBody(lead, daysSince);
+            if (!body) continue;
             rows.push({
                 user_id: managerId,
                 type: 'lead_stale',
                 title: 'Stale Lead',
-                body: `${lead.full_name} has had no activity for ${daysSince} days`,
+                body,
                 data: {
                     route: `/(tabs)/leads/${lead.id}`,
                     leadId: lead.id,
