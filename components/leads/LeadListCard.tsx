@@ -7,6 +7,7 @@
  * all on the leads theme bridge.
  */
 import React from 'react';
+import { contactPolicy } from '@/lib/leads/contactPolicy';
 import { Pressable, View, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Txt } from './ui/Txt';
@@ -22,6 +23,7 @@ import { PRODUCT_LABELS, type Lead } from '@/types/lead';
 function LeadListCardBase({ lead, onPress }: { lead: Lead; onPress: () => void }) {
     const { colors } = useLeadsTheme();
     const styles = useLeadsThemedStyles(makeStyles);
+    const { notice } = contactPolicy(lead);
     const isWon = lead.status === 'won';
     const isNew = lead.status === 'new';
     const src = resolveLeadSource(lead);
@@ -58,10 +60,13 @@ function LeadListCardBase({ lead, onPress }: { lead: Lead; onPress: () => void }
                     >
                         {lead.full_name || 'Unknown'}
                     </Txt>
-                    {lead.phone ? (
+                    {lead.phone && lead.source_name !== 'mktr' ? (
                         <Txt role="mono" size={13} color={colors.textMuted} style={styles.phone}>
                             {formatSgPhone(lead.phone)}
                         </Txt>
+                    ) : null}
+                    {notice ? (
+                        <Txt role="body" weight="semibold" size={12} color={colors.danger}>{notice}</Txt>
                     ) : null}
                     {/* Do-not-contact (MKTR suppression propagation) */}
                     {lead.do_not_contact_at ? (

@@ -1,5 +1,6 @@
 import Confetti, { CONFETTI_DURATION } from '@/components/Confetti';
 import { ActivityFeed } from '@/components/leads/ActivityFeed';
+import { contactPolicy } from '@/lib/leads/contactPolicy';
 import ContactConfirmModal from '@/components/leads/ContactConfirmModal';
 import NoteInput from '@/components/leads/NoteInput';
 import ReassignModal from '@/components/leads/ReassignModal';
@@ -65,6 +66,7 @@ export default function LeadDetailScreen() {
         error,
         setError,
         loadData,
+        authorizeContact,
         logActivity,
         handleChangeStatus,
         handleAddNote,
@@ -83,7 +85,7 @@ export default function LeadDetailScreen() {
     } = useLeadDetail({ leadId, userId: user?.id, userRole: user?.role, fullName: user?.full_name });
 
     // Contact confirmation (AppState-based) — preserved behavior.
-    const [pendingContact, setPendingContact] = useState<{ type: 'call' | 'whatsapp'; phone: string } | null>(null);
+    const [pendingContact, setPendingContact] = useState<{ type: 'call' | 'whatsapp'; phone: string; id: string; account: string } | null>(null);
     const [showContactConfirm, setShowContactConfirm] = useState(false);
     const hasPendingContact = useRef(false);
     const wentToBackground = useRef(false);
@@ -144,8 +146,13 @@ export default function LeadDetailScreen() {
                     Lead not found
                 </Txt>
                 <Txt role="body" size={14} color={colors.textMuted} center style={{ marginTop: 4 }}>
-                    This lead may have been removed
+                    {error || 'This lead may have been removed'}
                 </Txt>
+                {error ? (
+                    <TouchableOpacity onPress={() => void loadData()} accessibilityRole="button">
+                        <Txt role="body" weight="semibold" size={15} color={colors.accent}>Retry</Txt>
+                    </TouchableOpacity>
+                ) : null}
                 <TouchableOpacity
                     style={[styles.backBtn, { backgroundColor: colors.accent }]}
                     onPress={() => router.back()}
@@ -163,26 +170,17 @@ export default function LeadDetailScreen() {
     // 'marketing' renders the advisory banner but leaves service contact open.
     const dncBlocked = lead.do_not_contact_scope === 'all';
 
-    const handleCall = () => {
-        if (!lead.phone || dncBlocked) return;
+    const permission = contactPolicy(lead);
+    const contact = async (type: 'call' | 'whatsapp') => {
+        const phone = await authorizeContact(type);
+        if (!phone || !user?.id) return;
         hasPendingContact.current = true;
-        setPendingContact({ type: 'call', phone: lead.phone });
+        setPendingContact({ type, phone, id: lead.id, account: user.id });
         if (process.env.EXPO_PUBLIC_E2E_LINKING_BYPASS === '1') {
             setShowContactConfirm(true);
         } else {
-            Linking.openURL(`tel:${lead.phone.replace(/\s/g, '')}`);
-        }
-    };
-
-    const handleWhatsApp = () => {
-        if (!lead.phone || dncBlocked) return;
-        hasPendingContact.current = true;
-        setPendingContact({ type: 'whatsapp', phone: lead.phone });
-        if (process.env.EXPO_PUBLIC_E2E_LINKING_BYPASS === '1') {
-            setShowContactConfirm(true);
-        } else {
-            const phone = lead.phone.replace(/[\s+]/g, '');
-            Linking.openURL(`https://wa.me/${phone}`);
+            const uri = type === 'call' ? `tel:${phone.replace(/\s/g, '')}` : `https://wa.me/${phone.replace(/[\s+]/g, '')}`;
+            Linking.openURL(uri).catch(() => setError('Unable to start contact.'));
         }
     };
 
@@ -191,7 +189,7 @@ export default function LeadDetailScreen() {
         hasPendingContact.current = false;
         setPendingContact(null);
         setShowContactConfirm(false);
-        if (!pc || outcome === 'skip') return;
+        if (!pc || pc.id !== lead.id || pc.account !== user?.id || pc.phone !== lead.phone || outcome === 'skip') return;
 
         const displayPhone = formatSgPhone(pc.phone);
         const description =
@@ -201,7 +199,11 @@ export default function LeadDetailScreen() {
                     : `Called ${displayPhone} — no answer`
                 : `Sent WhatsApp to ${displayPhone}`;
 
-        logActivity(pc.type, description, { phone: pc.phone, outcome });
+        if (lead.source_name === 'mktr') {
+            logActivity(pc.type, pc.type === 'call' ? 'Called lead' : 'Sent WhatsApp', { outcome });
+        } else {
+            logActivity(pc.type, description, { phone: pc.phone, outcome });
+        }
         if (currentStatus === 'new') handleChangeStatus('contacted');
     };
 
@@ -353,7 +355,9 @@ export default function LeadDetailScreen() {
                 <Txt role="mono" size={13} color={colors.textMuted} tracking={0.3}>
                     {leadIdLabel}
                 </Txt>
-                {isManagerView ? (
+                {isManagerView && lead.source_name === 'mktr' ? (
+                    <View style={styles.pill} />
+                ) : isManagerView ? (
                     <Pressable
                         onPress={handleOpenReassign}
                         disabled={isReassigning}
@@ -430,7 +434,7 @@ export default function LeadDetailScreen() {
                         >
                             {lead.full_name || 'Unknown'}
                         </Txt>
-                        {lead.phone ? (
+                        {lead.phone && lead.source_name !== 'mktr' ? (
                             <Txt role="mono" size={15} color={colors.textMuted} style={{ marginTop: 4 }}>
                                 {formatSgPhone(lead.phone)}
                             </Txt>
@@ -498,18 +502,25 @@ export default function LeadDetailScreen() {
                     </View>
                 ) : null}
 
+                {permission.notice ? (
+                    <View style={styles.banner} testID="lead-registry-banner">
+                        <Txt role="body" weight="semibold" size={13} color={colors.danger}>
+                            {permission.notice}
+                        </Txt>
+                    </View>
+                ) : null}
                 {/* CTAs */}
                 <View style={styles.ctaRow}>
                     <Pressable
-                        onPress={handleCall}
-                        disabled={!lead.phone || dncBlocked}
+                        onPress={() => void contact('call')}
+                        disabled={!permission.call}
                         testID="lead-call-action"
                         accessibilityRole="button"
                         accessibilityLabel={`Call ${lead.full_name}`}
                         style={({ pressed }) => [
                             styles.cta,
                             styles.callCta,
-                            (pressed || !lead.phone || dncBlocked) && { opacity: 0.6 },
+                            (pressed || !permission.call) && { opacity: 0.6 },
                         ]}
                     >
                         <Ionicons name="call" size={20} color={colors.textInverse} />
@@ -518,15 +529,15 @@ export default function LeadDetailScreen() {
                         </Txt>
                     </Pressable>
                     <Pressable
-                        onPress={handleWhatsApp}
-                        disabled={!lead.phone || dncBlocked}
+                        onPress={() => void contact('whatsapp')}
+                        disabled={!permission.whatsapp}
                         testID="lead-whatsapp-action"
                         accessibilityRole="button"
                         accessibilityLabel={`WhatsApp ${lead.full_name}`}
                         style={({ pressed }) => [
                             styles.cta,
                             styles.waCta,
-                            (pressed || !lead.phone || dncBlocked) && { opacity: 0.6 },
+                            (pressed || !permission.whatsapp) && { opacity: 0.6 },
                         ]}
                     >
                         <Ionicons name="logo-whatsapp" size={20} color={colors.inkOnBrand} />
@@ -792,7 +803,7 @@ export default function LeadDetailScreen() {
             </KeyboardAwareScrollView>
 
             <ContactConfirmModal
-                visible={showContactConfirm}
+                visible={showContactConfirm && pendingContact?.id === lead.id && pendingContact.account === user?.id && pendingContact.phone === lead.phone}
                 contactType={pendingContact?.type ?? null}
                 leadName={lead.full_name}
                 colors={colors}
@@ -800,7 +811,7 @@ export default function LeadDetailScreen() {
             />
 
             <ReassignModal
-                visible={showReassignModal}
+                visible={showReassignModal && lead.source_name !== 'mktr'}
                 leadName={lead.full_name}
                 agents={reassignAgents}
                 colors={colors}

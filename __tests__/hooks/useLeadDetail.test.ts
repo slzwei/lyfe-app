@@ -1,4 +1,6 @@
 import { renderHook, act, waitFor } from '@testing-library/react-native';
+import { AppState } from 'react-native';
+import { contactPolicy } from '@/lib/leads/contactPolicy';
 import { useLeadDetail } from '@/hooks/useLeadDetail';
 import type { Lead, LeadActivity } from '@/types/lead';
 
@@ -9,6 +11,7 @@ jest.mock('@/lib/supabase');
 // ---------------------------------------------------------------------------
 
 const mockFetchLead = jest.fn();
+const mockVerifyMktrContact = jest.fn();
 const mockFetchLeadActivities = jest.fn();
 const mockUpdateLeadStatus = jest.fn();
 const mockAddLeadNote = jest.fn();
@@ -18,6 +21,7 @@ const mockReassignLead = jest.fn();
 
 jest.mock('@/lib/leads', () => ({
     fetchLead: (...args: any[]) => mockFetchLead(...args),
+    verifyMktrContact: (...args: any[]) => mockVerifyMktrContact(...args),
     fetchLeadActivities: (...args: any[]) => mockFetchLeadActivities(...args),
     updateLeadStatus: (...args: any[]) => mockUpdateLeadStatus(...args),
     addLeadNote: (...args: any[]) => mockAddLeadNote(...args),
@@ -533,7 +537,7 @@ describe('useLeadDetail', () => {
             ]);
         });
 
-        it('opens modal even when userId is undefined (no agent fetch)', async () => {
+        it('keeps the modal closed when userId is undefined', async () => {
             setupSuccessfulLoad();
 
             const { result } = renderHook(() =>
@@ -549,7 +553,8 @@ describe('useLeadDetail', () => {
             });
 
             expect(mockFetchTeamAgents).not.toHaveBeenCalled();
-            expect(result.current.showReassignModal).toBe(true);
+            expect(result.current.showReassignModal).toBe(false);
+            expect(result.current.lead).toBeNull();
         });
     });
 
@@ -773,7 +778,7 @@ describe('useLeadDetail', () => {
             expect(mockAddLeadActivity).not.toHaveBeenCalled();
         });
 
-        it('uses "me" as user_id when userId is undefined', async () => {
+        it('does not retain activities or a lead after losing user identity', async () => {
             setupSuccessfulLoad();
 
             const { result } = renderHook(() =>
@@ -788,8 +793,8 @@ describe('useLeadDetail', () => {
                 result.current.logActivity('call', 'Anon call', {});
             });
 
-            const activity = result.current.activities[0];
-            expect(activity.user_id).toBe('me');
+            expect(result.current.lead).toBeNull();
+            expect(result.current.activities).toEqual([]);
             // addLeadActivity should NOT be called when userId is undefined
             expect(mockAddLeadActivity).not.toHaveBeenCalled();
         });
@@ -886,5 +891,94 @@ describe('useLeadDetail', () => {
 
             expect(result.current.error).toBeNull();
         });
+    });
+});
+
+describe('MKTR mobile authority', () => {
+    const imported = { ...LEAD, source_name: 'mktr', mktr_dnc: {
+        revision: '1', status: 'not_requested' as const, noVoiceCall: false, noTextMessage: false, noFax: false, validUntil: null,
+    } };
+    beforeEach(() => { mockVerifyMktrContact.mockResolvedValue(true); });
+    it.each(['upstream correction', 'offline'])('denies a stale mirror on %s', async reason => {
+        setupSuccessfulLoad(imported);
+        const { result } = renderHook(() => useLeadDetail(defaultParams));
+        await waitFor(() => expect(result.current.lead).toBeTruthy());
+        if (reason === 'offline') mockVerifyMktrContact.mockRejectedValueOnce(new Error('offline'));
+        else mockVerifyMktrContact.mockResolvedValueOnce(false);
+        await act(async () => expect(await result.current.authorizeContact('call')).toBeNull());
+        expect(mockVerifyMktrContact).toHaveBeenCalledWith(imported, 'call');
+        expect(result.current.lead).toBeNull();
+        expect(result.current.activities).toEqual([]);
+    });
+    it('blocks a manager and a previously-open reassignment picker from queueing a change', async () => {
+        setupSuccessfulLoad(imported);
+        const { result } = renderHook(() => useLeadDetail(defaultParams));
+        await waitFor(() => expect(result.current.lead).toBeTruthy());
+        await act(async () => {
+            await result.current.handleOpenReassign();
+            await result.current.handleReassign({ id: 'other', full_name: 'Another agent' });
+        });
+        expect(result.current.showReassignModal).toBe(false);
+        expect(mockReassignLead).not.toHaveBeenCalled();
+        expect(mockFetchTeamAgents).not.toHaveBeenCalled();
+    });
+    it('denies a stale tap, clears stale activities and cannot reopen offline', async () => {
+        setupSuccessfulLoad(imported);
+        const { result } = renderHook(() => useLeadDetail(defaultParams));
+        await waitFor(() => expect(result.current.lead).toBeTruthy());
+        mockFetchLead.mockResolvedValueOnce({ data: null, error: 'access lost' });
+        await act(async () => expect(await result.current.authorizeContact('call')).toBeNull());
+        expect(result.current.lead).toBeNull();
+        expect(result.current.activities).toEqual([]);
+        mockFetchLead.mockRejectedValueOnce(new Error('offline'));
+        await act(async () => { await result.current.loadData(); });
+        expect(result.current.lead).toBeNull();
+    });
+    it('clears on background, discards a late response and fails closed on offline foreground', async () => {
+        let change!: (state: string) => void;
+        const listener = jest.spyOn(AppState, 'addEventListener').mockImplementation((_event, callback) => {
+            change = callback as (state: string) => void;
+            return { remove: jest.fn() } as ReturnType<typeof AppState.addEventListener>;
+        });
+        try {
+            setupSuccessfulLoad(imported);
+            const { result } = renderHook(() => useLeadDetail(defaultParams));
+            await waitFor(() => expect(result.current.lead).toBeTruthy());
+            let finish!: (value: unknown) => void;
+            mockFetchLead.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+            const pending = result.current.authorizeContact('call');
+            act(() => change('background'));
+            expect(result.current.lead).toBeNull();
+            expect(result.current.activities).toEqual([]);
+            mockFetchLead.mockRejectedValueOnce(new Error('offline'));
+            await act(async () => { change('active'); });
+            finish({ data: imported, error: null });
+            expect(await pending).toBeNull();
+            expect(result.current.lead).toBeNull();
+            expect(result.current.activities).toEqual([]);
+        } finally {
+            listener.mockRestore();
+        }
+    });
+    it('blocks voice, text, full suppression, expiry and unknown evidence independently', () => {
+        const flags = { revision: '1', status: 'registered' as const, noVoiceCall: true, noTextMessage: false, noFax: false, validUntil: null };
+        const row = { ...imported, mktr_dnc: flags };
+        expect(contactPolicy(row)).toMatchObject({ call: false, whatsapp: true, notice: 'No calls' });
+        expect(contactPolicy({ ...row, do_not_contact_scope: 'all' })).toMatchObject({ call: false, whatsapp: false });
+        expect(contactPolicy({ ...row, mktr_dnc: { ...flags, validUntil: '2000-01-01' } }).whatsapp).toBe(false);
+        expect(contactPolicy({ ...row, mktr_dnc: undefined }).call).toBe(false);
+        expect(contactPolicy({ ...row, mktr_dnc: null })).toMatchObject({ call: false, whatsapp: false });
+        expect(contactPolicy({ ...row, mktr_dnc: { ...flags, noVoiceCall: false, noTextMessage: true } }))
+            .toMatchObject({ call: true, whatsapp: false });
+        expect(contactPolicy({ ...imported, do_not_contact_scope: 'marketing' })).toMatchObject({ call: true, whatsapp: true });
+    });
+    it('refreshes a channel restriction before a tap', async () => {
+        setupSuccessfulLoad(imported);
+        const { result } = renderHook(() => useLeadDetail(defaultParams));
+        await waitFor(() => expect(result.current.lead).toBeTruthy());
+        const dnc = { revision: '1', status: 'registered', noVoiceCall: false, noTextMessage: true, noFax: false, validUntil: null };
+        mockFetchLead.mockResolvedValue({ data: { ...imported, mktr_dnc: dnc }, error: null });
+        await act(async () => expect(await result.current.authorizeContact('whatsapp')).toBeNull());
+        await act(async () => expect(await result.current.authorizeContact('call')).toBe(imported.phone));
     });
 });

@@ -92,6 +92,10 @@ max_enrolled_factors = 10
 enabled = true
 policy = "oneshot"
 
+# User-scoped mobile authorization, with a second auth check inside the handler.
+[functions.mktr-contact]
+verify_jwt = true
+
 # Functions called by external systems that authenticate via something other
 # than a Supabase JWT. Without verify_jwt = false, the platform gateway rejects
 # these requests with UNAUTHORIZED_NO_AUTH_HEADER before the function runs.
