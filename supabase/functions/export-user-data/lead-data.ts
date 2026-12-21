@@ -1,12 +1,14 @@
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
 function notificationLinks(row: Row): string[] {
-    const data = row.data ?? {};
+    const data = row.data && typeof row.data === 'object' ? row.data as Row : {};
     const route = typeof data.route === 'string' ? data.route.match(/\/leads\/([^/?#]+)/)?.[1] : undefined;
-    return [data.leadId, data.lead_id, route].filter((id) => id != null);
+    return [data.leadId, data.lead_id, route]
+        .filter((id) => id != null)
+        .map((id) => typeof id === 'string' ? id.toLowerCase() : '');
 }
 
 // Use the authenticated caller's client throughout. An importer stores the
@@ -40,7 +42,7 @@ export async function readLeadExport(client: SupabaseClient, uid: string, since:
         }
     }
     function current(row: Row) {
-        const fresh = visible.get(row.id);
+        const fresh = typeof row.id === 'string' ? visible.get(row.id) : undefined;
         return fresh && fresh.source_name === row.source_name && fresh.assigned_to === row.assigned_to &&
             fresh.updated_at === row.updated_at;
     }

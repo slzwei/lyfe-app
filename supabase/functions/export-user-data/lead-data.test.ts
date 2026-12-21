@@ -18,13 +18,13 @@ function fixture(rows: ReturnType<typeof lead>[], visible: ReturnType<typeof lea
         auth: { persistSession: false, autoRefreshToken: false },
         global: {
             headers: { Authorization: 'Bearer test-user' },
-            fetch: async (input, init) => {
+            fetch: (input, init) => {
                 const url = new URL(String(input));
                 const table = url.pathname.split('/').pop();
                 const params = url.searchParams;
                 check(new Headers(init?.headers).get('Authorization') === 'Bearer test-user');
-                const reply = (items: unknown[]) => Response.json(items);
-                const error = () => Response.json({ message: 'Unavailable' }, { status: 403 });
+                const reply = (items: unknown[]) => Promise.resolve(Response.json(items));
+                const error = () => Promise.resolve(Response.json({ message: 'Unavailable' }, { status: 403 }));
                 if (table === fail) return error();
                 if (table === 'leads') {
                     if (params.has('id')) {
@@ -46,6 +46,9 @@ function fixture(rows: ReturnType<typeof lead>[], visible: ReturnType<typeof lea
                     ...rows.map(r => ({ data: { leadId: r.id } })),
                     { data: { route: '/(tabs)/leads/' + id(2) } },
                     { data: { lead_id: id(2) } },
+                    { data: { leadId: true } },
+                    { data: { leadId: 'unparseable' } },
+                    { data: { leadId: id(1), route: '/(tabs)/leads/' + id(2) } },
                 ]);
             },
         },
